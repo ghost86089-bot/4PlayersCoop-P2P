@@ -6247,7 +6247,7 @@ void run(void*) {
             const Vec3 localPos = A::GET_ENTITY_COORDS(player, true);
             if (finite(localPos)) localState.pos = {localPos.x, localPos.y, localPos.z};
             if (hasEntityVelocity) {
-                const Vec3 v = shvi::invoke<Vec3>(kGetEntityVelocity, player);
+                const Vec3 v = shvi::invoke<Vec3>(kGetEntityVelocity, player.lo, player.hi);
                 if (dispatched() && finite(v)) localState.vel = {v.x, v.y, v.z};
             }
             localState.heading = hasGetHeading ? A::GET_ENTITY_HEADING(player) : 0.0f;
@@ -6290,7 +6290,7 @@ void run(void*) {
                         if (finite(vr)) localState.vehRot = {vr.x, vr.y, vr.z};
                     }
                     if (hasEntityVelocity) {
-                        const Vec3 vv = shvi::invoke<Vec3>(kGetEntityVelocity, veh);
+                        const Vec3 vv = shvi::invoke<Vec3>(kGetEntityVelocity, veh.lo, veh.hi);
                         if (dispatched() && finite(vv)) localState.vehVel = {vv.x, vv.y, vv.z};
                     }
                     if (hasGetSeat) {
