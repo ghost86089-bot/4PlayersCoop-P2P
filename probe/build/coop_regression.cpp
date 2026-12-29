@@ -725,7 +725,7 @@ void test_dead_clone() {
     view.hasClones = true;
     view.cameraAvailable = true;
     menu.Update(view);
-    for (int i = 0; i < 11; ++i) menu.Handle(Action::Down); // P2 -> Revive
+    for (int i = 0; i < 12; ++i) menu.Handle(Action::Down); // P2 -> Revive
     const auto mode = menu.Handle(Action::Select);
     expect(mode && mode->operation == coop_menu::Operation::ToggleCloneRevive,
            "The main menu must expose the Manual/Auto revive option.");
@@ -1154,7 +1154,7 @@ void test_phone_camera() {
     coop_menu::Menu menu;
     menu.Update(view);
     menu.Handle(Action::Open);
-    for (int i = 0; i < 8; ++i) menu.Handle(Action::Down);
+    for (int i = 0; i < 9; ++i) menu.Handle(Action::Down);
     for (const auto mode : {Mode::Overlay, Mode::Pause, Mode::Off}) {
         const auto layout = menu.Layout();
         const auto index = static_cast<unsigned>(mode);
@@ -1493,7 +1493,7 @@ void test_solo_camera_and_testing() {
     coop_menu::Menu solo;
     solo.Update(view);
     solo.Handle(Action::Open);
-    for (int i = 0; i < 4; ++i) solo.Handle(Action::Down);
+    for (int i = 0; i < 5; ++i) solo.Handle(Action::Down);
     const auto camera = solo.Handle(Action::Select);
     expect(camera && camera->operation == coop_menu::Operation::Camera, "Solo camera must be selectable.");
     CoopCamera cam{};
@@ -1509,7 +1509,7 @@ void test_solo_camera_and_testing() {
     view.clones[1].state = coop_menu::SlotState::Active;
     menu.Update(view);
     menu.Handle(Action::Open);
-    for (int i = 0; i < 14; ++i) menu.Handle(Action::Down);
+    for (int i = 0; i < 15; ++i) menu.Handle(Action::Down);
     menu.Handle(Action::Select);
     menu.Handle(Action::Down);
     const auto control = menu.Handle(Action::Select);
@@ -1745,7 +1745,7 @@ void test_health_bars() {
     view.hasClones = view.cameraAvailable = true;
     menu.Update(view);
     menu.Handle(Action::Open);
-    for (int i = 0; i < 6; ++i) menu.Handle(Action::Down);
+    for (int i = 0; i < 7; ++i) menu.Handle(Action::Down);
     PlayerIndicators players;
     std::vector<CloneSlot> clones(1);
     clones[0].actor = {4, 8};
