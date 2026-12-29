@@ -2,6 +2,7 @@
 #include "coop_camera_view.h"
 #include "coop_menu.h"
 #include "coop_input_bridge.h"
+#include "coop_p2p.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -432,6 +433,11 @@ struct CloneSlot {
     bool cancelledAllyJack = false;
     bool clearedIdleAi = false;
     std::uint64_t shuffleUntilMs = 0;
+    // Peer-to-Peer remote player binding
+    bool isRemotePeer = false;
+    std::uint8_t remotePeerSlot = 0;
+    std::uint64_t lastRemoteTaskMs = 0;
+    std::uint32_t lastRemoteWeapon = 0;
 };
 
 struct ProtagonistCombatState {
@@ -678,6 +684,31 @@ bool save_coop_setting(const std::filesystem::path& path, std::string_view key, 
         ini += '\n';
     }
     return coop_input::SavePreferences(path, ini);
+}
+
+coop_p2p::Config load_p2p_config(const std::filesystem::path& path) {
+    coop_p2p::Config cfg{};
+    std::ifstream file(path);
+    const std::string ini((std::istreambuf_iterator<char>(file)), {});
+    cfg.mode = coop_p2p::ParseMode(coop_ini_value(ini, "p2p_mode"));
+    if (const auto host = coop_ini_value(ini, "p2p_host"); !host.empty()) {
+        cfg.hostAddress = std::string(host);
+    }
+    if (const auto portStr = coop_ini_value(ini, "p2p_port"); !portStr.empty()) {
+        const long parsed = std::strtol(std::string(portStr).c_str(), nullptr, 10);
+        if (parsed >= 1 && parsed <= 65535) cfg.port = static_cast<std::uint16_t>(parsed);
+    }
+    if (const auto name = coop_ini_value(ini, "p2p_name"); !name.empty()) {
+        cfg.playerName = std::string(name);
+    }
+    if (const auto sync = coop_ini_value(ini, "p2p_sync_world"); !sync.empty()) {
+        cfg.syncWorld = (sync != "off" && sync != "0" && sync != "false");
+    }
+    if (const auto hzStr = coop_ini_value(ini, "p2p_tick_hz"); !hzStr.empty()) {
+        const long parsed = std::strtol(std::string(hzStr).c_str(), nullptr, 10);
+        if (parsed >= 10 && parsed <= 60) cfg.tickHz = static_cast<int>(parsed);
+    }
+    return cfg;
 }
 
 void init_paths() {
@@ -4097,6 +4128,13 @@ void run(void*) {
     reticles.reserve(64);
     bool friendlyFireEnabled = coop_setting_is(coopIni, "friendly_fire", "on");
     bool autoReviveClones = coop_setting_is(coopIni, "clone_revive", "auto");
+    coop_p2p::Config p2pConfig = load_p2p_config(coopIni);
+    coop_p2p::Session p2pSession;
+    bool p2pAutoStarted = false;
+    bool p2pLanScanning = false;
+    bool p2pPrevLocalShooting = false;
+    std::uint64_t p2pLastShotSentMs = 0;
+    std::uint32_t p2pAppliedWeather = 0;
     set_status("Waiting for Story Mode...");
 
     const auto has = [api](const char* name) { return api->native_exists(shvi_engine_hash(name)) != 0; };
@@ -4248,6 +4286,14 @@ void run(void*) {
     const bool hasDisableFiring = has("DISABLE_PLAYER_FIRING");
     const bool hasControlNormal = has("GET_CONTROL_NORMAL");
     const bool hasEntitySpeed = has("GET_ENTITY_SPEED");
+    const bool hasGetEntityRot  = has("GET_ENTITY_ROTATION");
+    const bool hasSetEntityRot  = has("SET_ENTITY_ROTATION");
+    const bool hasSetEntityVel  = has("SET_ENTITY_VELOCITY");
+    const bool hasSetPedIntoVeh = has("SET_PED_INTO_VEHICLE");
+    const bool hasClockGet      = has("GET_CLOCK_HOURS") && has("GET_CLOCK_MINUTES") && has("GET_CLOCK_SECONDS");
+    const bool hasClockSet      = has("SET_CLOCK_TIME");
+    const bool hasWeatherGet    = has("GET_PREV_WEATHER_TYPE_HASH_NAME");
+    const bool hasWeatherSet    = has("SET_WEATHER_TYPE");
     const bool hasIsRagdoll     = has("IS_PED_RAGDOLL");
     const bool hasInMelee       = has("IS_PED_IN_MELEE_COMBAT");
     const bool hasInCombat      = has("IS_PED_IN_COMBAT");
@@ -4951,6 +4997,48 @@ void run(void*) {
                 view.testingAvailable = view.testingEnabled && has_main_device() && view.hasClones;
                 view.testingTargetIndex = g_demoTarget;
                 view.testingTarget = coop_menu::kPlayerTags.at(g_demoTarget);
+                view.p2pActive = p2pSession.IsActive();
+                view.p2pIsHost = p2pSession.IsHost();
+                view.p2pConnected = p2pSession.IsConnected();
+                view.p2pSyncWorld = p2pConfig.syncWorld;
+                view.p2pPlayerName = p2pConfig.playerName;
+                view.p2pEndpoint = p2pConfig.hostAddress + ":" + std::to_string(p2pConfig.port);
+                view.p2pLastError = p2pSession.LastError();
+                view.p2pLanScanning = p2pLanScanning && !p2pSession.IsActive();
+                if (view.p2pLanScanning) {
+                    for (const auto& h : p2pSession.DiscoveredHosts()) {
+                        view.p2pDiscovered.push_back({
+                            h.hostName + " (" + h.address + ":" + std::to_string(h.port) + ")",
+                            std::to_string(h.playerCount) + "/" + std::to_string(h.maxPlayers)
+                        });
+                    }
+                }
+                if (!p2pSession.IsActive()) {
+                    view.p2pStatus = "Offline";
+                } else if (p2pSession.IsHost()) {
+                    view.p2pStatus = "Host (" + std::to_string(p2pSession.ConnectedPlayerCount()) + "/4)";
+                } else if (p2pSession.IsConnected()) {
+                    const auto ping = p2pSession.Peers()[0].pingMs;
+                    view.p2pStatus = "Connected (" + std::to_string(p2pSession.ConnectedPlayerCount()) + "/4 · " +
+                                     std::to_string(ping) + "ms)";
+                } else {
+                    view.p2pStatus = "Connecting...";
+                }
+                if (p2pLanScanning && !p2pSession.IsActive()) {
+            p2pSession.PollLanScan(tNow);
+        }
+        if (p2pSession.IsActive()) {
+                    for (int p = 0; p < coop_p2p::kMaxPlayers; ++p) {
+                        const auto& peer = p2pSession.Peers()[p];
+                        if (!peer.connected) continue;
+                        std::string label = std::string(coop_menu::kPlayerTags[p]) + " - " +
+                            (peer.name.empty() ? "Player" : peer.name);
+                        if (p == 0) label += " [Host]";
+                        if (p == p2pSession.LocalSlot()) label += " (You)";
+                        else if (peer.pingMs > 0) label += " (" + std::to_string(peer.pingMs) + "ms)";
+                        view.p2pPeers.push_back({std::move(label), true, p == p2pSession.LocalSlot()});
+                    }
+                }
                 static std::vector<coop_menu::CharacterChoice> cachedStorySkins;
                 static std::uint64_t cachedStorySkinsMs = 0;
                 if (cachedStorySkins.empty() || tNow - cachedStorySkinsMs >= 10000) {
@@ -4988,6 +5076,16 @@ void run(void*) {
                         row.state = spawn->state();
                     } else if (spawnFailed[slot]) {
                         row.state = coop_menu::SlotState::Failed;
+                    }
+                    if (p2pSession.IsConnected()) {
+                        const int peerSlot = p2pSession.CloneSlotToPeerSlot(slot);
+                        if (peerSlot >= 0 && p2pSession.Peers()[peerSlot].connected) {
+                            const auto& peer = p2pSession.Peers()[peerSlot];
+                            row.isRemotePeer = true;
+                            row.remotePeerLabel = std::string(coop_menu::kPlayerTags[peerSlot]) + ": " +
+                                (peer.name.empty() ? "Remote Player" : peer.name) +
+                                (peer.pingMs > 0 ? (" (" + std::to_string(peer.pingMs) + "ms)") : "");
+                        }
                     }
                     if (row.state == coop_menu::SlotState::Active) {
                         row.weapon = weapon_display_name(clone_effective_weapon(*actor, hasGetCurWpn, hasHeldWpn));
@@ -5065,6 +5163,105 @@ void run(void*) {
                     case coop_menu::Operation::Reunite:
                         g_reqBring.store(true);
                         break;
+                    case coop_menu::Operation::P2PHost: {
+                        if (p2pLanScanning) { p2pSession.StopLanScan(); p2pLanScanning = false; }
+                        p2pConfig = load_p2p_config(coopIni);
+                        if (p2pSession.StartHost(p2pConfig.port, p2pConfig.playerName, tNow)) {
+                            coopCam.selected = false;
+                            char msg[128];
+                            std::snprintf(msg, sizeof(msg), "P2P Hosting on UDP port %u",
+                                          static_cast<unsigned>(p2pSession.BoundPort()));
+                            api->log(msg);
+                            set_status(msg);
+                        } else {
+                            set_status(p2pSession.LastError().c_str());
+                        }
+                        break;
+                    }
+                    case coop_menu::Operation::P2PJoin: {
+                        if (p2pLanScanning) { p2pSession.StopLanScan(); p2pLanScanning = false; }
+                        p2pConfig = load_p2p_config(coopIni);
+                        if (p2pSession.StartClient(p2pConfig.hostAddress, p2pConfig.port, p2pConfig.playerName, tNow)) {
+                            coopCam.selected = false;
+                            char msg[128];
+                            std::snprintf(msg, sizeof(msg), "P2P Connecting to %s:%u...",
+                                          p2pConfig.hostAddress.c_str(), static_cast<unsigned>(p2pConfig.port));
+                            api->log(msg);
+                            set_status(msg);
+                        } else {
+                            set_status(p2pSession.LastError().c_str());
+                        }
+                        break;
+                    }
+                    case coop_menu::Operation::P2PScanLan: {
+                        if (p2pLanScanning) {
+                            p2pSession.StopLanScan();
+                            p2pLanScanning = false;
+                            set_status("LAN scan stopped");
+                        } else {
+                            p2pConfig = load_p2p_config(coopIni);
+                            p2pSession.StartLanScan(p2pConfig.port, tNow);
+                            p2pLanScanning = true;
+                            set_status("Scanning LAN for P2P hosts...");
+                        }
+                        break;
+                    }
+                    case coop_menu::Operation::P2PJoinDiscovered: {
+                        const auto& hosts = p2pSession.DiscoveredHosts();
+                        if (command->slot < hosts.size()) {
+                            const auto chosen = hosts[command->slot];
+                            p2pSession.StopLanScan();
+                            p2pLanScanning = false;
+                            p2pConfig.hostAddress = chosen.address;
+                            p2pConfig.port = chosen.port;
+                            save_coop_setting(coopIni, "p2p_host", chosen.address);
+                            save_coop_setting(coopIni, "p2p_port", std::to_string(chosen.port));
+                            if (p2pSession.StartClient(chosen.address, chosen.port, p2pConfig.playerName, tNow)) {
+                                coopCam.selected = false;
+                                char msg[128];
+                                std::snprintf(msg, sizeof(msg), "Joining %s (%s:%u)...",
+                                              chosen.hostName.c_str(), chosen.address.c_str(),
+                                              static_cast<unsigned>(chosen.port));
+                                api->log(msg);
+                                set_status(msg);
+                            } else {
+                                set_status(p2pSession.LastError().c_str());
+                            }
+                        }
+                        break;
+                    }
+                    case coop_menu::Operation::P2PDisconnect: {
+                        p2pSession.Stop();
+                        for (const auto& c : clones) {
+                            if (c.isRemotePeer && !cleaning(c.slotId)) request_remove(c.slotId);
+                        }
+                        api->log("story_probe: P2P session stopped");
+                        set_status("P2P disconnected");
+                        break;
+                    }
+                    case coop_menu::Operation::P2PTeleportToHost: {
+                        if (p2pSession.IsClient() && p2pSession.IsConnected()) {
+                            coop_p2p::PlayerState hostState{};
+                            if (p2pSession.SampleRemotePeer(0, tNow, hostState)) {
+                                const Vec3 dest{hostState.pos.x + 1.5f, hostState.pos.y, hostState.pos.z + 0.5f};
+                                if (finite(dest)) {
+                                    teleport_ped_safe(player, dest);
+                                    if (hasHeading) A::SET_ENTITY_HEADING(player, hostState.heading);
+                                    set_status("Teleported to P2P Host");
+                                }
+                            } else {
+                                set_status("Waiting for host position...");
+                            }
+                        }
+                        break;
+                    }
+                    case coop_menu::Operation::P2PToggleWorldSync: {
+                        p2pConfig.syncWorld = !p2pConfig.syncWorld;
+                        if (!save_coop_setting(coopIni, "p2p_sync_world", p2pConfig.syncWorld ? "on" : "off")) {
+                            set_status("P2P World Sync changed, save failed");
+                        }
+                        break;
+                    }
                     case coop_menu::Operation::Camera:
                         g_reqToggleCam.store(true);
                         break;
@@ -5728,7 +5925,9 @@ void run(void*) {
                     arm_clone(slot, hasGiveWpnCol);
                     const bool hadClones = !clones.empty();
                     clones.push_back(slot);
-                    coopCam.update_clone_session(hadClones, true);
+                    if (!p2pSession.IsActive()) {
+                        coopCam.update_clone_session(hadClones, true);
+                    }
                     char logBuf[128];
                     std::snprintf(logBuf, sizeof(logBuf), "story_probe: %s READY (device=%s)",
                                   coop_menu::slot_tag(slot.slotId), device_name(legacyDemo
@@ -5979,6 +6178,14 @@ void run(void*) {
         }
 
         const bool manualBring = g_reqBring.exchange(false);
+        if (manualBring && p2pSession.IsHost()) {
+            const Vec3 hostPos = A::GET_ENTITY_COORDS(player, true);
+            const float hostHdg = hasGetHeading ? A::GET_ENTITY_HEADING(player) : 0.0f;
+            if (finite(hostPos)) {
+                p2pSession.SendTeleport({hostPos.x, hostPos.y, hostPos.z}, hostHdg);
+                set_status("Summoned all P2P peers to your location");
+            }
+        }
         if (manualBring || autoRespawnBring) {
             if (clones.empty()) {
                 if (manualBring) {
@@ -6010,6 +6217,184 @@ void run(void*) {
                     set_status("Team reunited at protagonist respawn");
                 }
                 update_hud_ready(clones, coopCam.renderConfirmed, winmmPads);
+            }
+        }
+
+        // -----------------------------------------------------------------
+        // Peer-to-Peer (2-4 Players) Session Tick & Reconciliation
+        // -----------------------------------------------------------------
+        if (!p2pAutoStarted && p2pConfig.mode != coop_p2p::Mode::Off) {
+            p2pAutoStarted = true;
+            if (p2pConfig.mode == coop_p2p::Mode::Host) {
+                if (p2pSession.StartHost(p2pConfig.port, p2pConfig.playerName, tNow)) {
+                    coopCam.selected = false;
+                    api->log("story_probe: auto-started P2P Host from coop.ini");
+                    set_status("P2P Host active");
+                }
+            } else if (p2pConfig.mode == coop_p2p::Mode::Client) {
+                if (p2pSession.StartClient(p2pConfig.hostAddress, p2pConfig.port, p2pConfig.playerName, tNow)) {
+                    coopCam.selected = false;
+                    api->log("story_probe: auto-joining P2P Host from coop.ini");
+                    set_status("Connecting to P2P Host...");
+                }
+            }
+        }
+        if (p2pLanScanning && !p2pSession.IsActive()) {
+            p2pSession.PollLanScan(tNow);
+        }
+        if (p2pSession.IsActive()) {
+            coop_p2p::PlayerState localState{};
+            const Vec3 localPos = A::GET_ENTITY_COORDS(player, true);
+            if (finite(localPos)) localState.pos = {localPos.x, localPos.y, localPos.z};
+            if (hasEntityVelocity) {
+                const Vec3 v = shvi::invoke<Vec3>(kGetEntityVelocity, player);
+                if (dispatched() && finite(v)) localState.vel = {v.x, v.y, v.z};
+            }
+            localState.heading = hasGetHeading ? A::GET_ENTITY_HEADING(player) : 0.0f;
+            const auto localCurWpn = clone_current_weapon(player, hasGetCurWpn, hasHeldWpn);
+            localState.weaponHash = localCurWpn;
+            if (healthAvailable) {
+                localState.health = static_cast<std::int16_t>(std::clamp(A::GET_ENTITY_HEALTH(player), 0, 32000));
+                localState.maxHealth = static_cast<std::int16_t>(std::clamp(A::GET_ENTITY_MAX_HEALTH(player, false), 1, 32000));
+            }
+            localState.modelHash = static_cast<std::uint32_t>(A::GET_ENTITY_MODEL(player));
+            const bool localDead = ped_is_dead(player, hasIsDead, hasPedDead);
+            if (localDead) localState.flags |= coop_p2p::PlayerFlags::kIsDead;
+            const bool localRagdoll = hasIsRagdoll && A::IS_PED_RAGDOLL(player);
+            if (localRagdoll) localState.flags |= coop_p2p::PlayerFlags::kIsRagdoll;
+            const bool localAiming = hasFreeAimCheck && A::IS_PLAYER_FREE_AIMING(A::GET_PLAYER_INDEX());
+            if (localAiming) localState.flags |= coop_p2p::PlayerFlags::kIsAiming;
+            const bool localShooting = hasPedShooting && A::IS_PED_SHOOTING(player);
+            if (localShooting) localState.flags |= coop_p2p::PlayerFlags::kIsFiring;
+            const float localSpeed = hasEntitySpeed ? A::GET_ENTITY_SPEED(player) : 0.0f;
+            if (localSpeed > 4.2f) localState.flags |= coop_p2p::PlayerFlags::kIsSprinting;
+            else if (localSpeed > 0.3f) localState.flags |= coop_p2p::PlayerFlags::kIsWalking;
+            if (hasForward) {
+                const Vec3 fwd = A::GET_ENTITY_FORWARD_VECTOR(player);
+                if (finite(fwd)) {
+                    localState.aimTarget = {localState.pos.x + fwd.x * 25.0f,
+                                            localState.pos.y + fwd.y * 25.0f,
+                                            localState.pos.z + 0.5f + fwd.z * 25.0f};
+                }
+            }
+            if (hasInVeh && A::IS_PED_IN_ANY_VEHICLE(player, false, false, true)) {
+                const Ref veh = hasGetVehUsing ? A::GET_VEHICLE_PED_IS_USING(player, false) : Ref{};
+                if (valid(veh) && A::DOES_ENTITY_EXIST(veh)) {
+                    localState.flags |= coop_p2p::PlayerFlags::kInVehicle;
+                    localState.vehModel = static_cast<std::uint32_t>(A::GET_ENTITY_MODEL(veh));
+                    localState.vehNetId = static_cast<std::uint32_t>(veh.lo & 0xFFFFFFFFull);
+                    const Vec3 vp = A::GET_ENTITY_COORDS(veh, true);
+                    if (finite(vp)) localState.vehPos = {vp.x, vp.y, vp.z};
+                    if (hasGetEntityRot) {
+                        const Vec3 vr = A::GET_ENTITY_ROTATION(veh, 2);
+                        if (finite(vr)) localState.vehRot = {vr.x, vr.y, vr.z};
+                    }
+                    if (hasEntityVelocity) {
+                        const Vec3 vv = shvi::invoke<Vec3>(kGetEntityVelocity, veh);
+                        if (dispatched() && finite(vv)) localState.vehVel = {vv.x, vv.y, vv.z};
+                    }
+                    if (hasGetSeat) {
+                        for (int s = -1; s <= 3; ++s) {
+                            if (same(A::GET_PED_IN_VEHICLE_SEAT(veh, s), player)) {
+                                localState.vehSeat = static_cast<std::int8_t>(s);
+                                if (s == -1) localState.flags |= coop_p2p::PlayerFlags::kIsDriver;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (localShooting && (!p2pPrevLocalShooting || tNow - p2pLastShotSentMs >= 120)) {
+                p2pLastShotSentMs = tNow;
+                const coop_p2p::Vec3f origin{localState.pos.x, localState.pos.y, localState.pos.z + 0.55f};
+                p2pSession.SendShot(origin, localState.aimTarget, localState.weaponHash);
+            }
+            p2pPrevLocalShooting = localShooting;
+
+            p2pSession.Poll(tNow, localState, p2pConfig.tickHz);
+
+            if (p2pSession.IsHost() && p2pConfig.syncWorld) {
+                coop_p2p::WorldState ws{};
+                if (hasClockGet) {
+                    ws.hour = static_cast<std::uint8_t>(std::clamp(A::GET_CLOCK_HOURS(), 0, 23));
+                    ws.minute = static_cast<std::uint8_t>(std::clamp(A::GET_CLOCK_MINUTES(), 0, 59));
+                    ws.second = static_cast<std::uint8_t>(std::clamp(A::GET_CLOCK_SECONDS(), 0, 59));
+                }
+                if (hasWeatherGet) {
+                    ws.weatherHash = A::GET_PREV_WEATHER_TYPE_HASH_NAME();
+                }
+                ws.flags = (friendlyFireEnabled ? 1u : 0u) | (infiniteAmmo ? 2u : 0u);
+                p2pSession.BroadcastWorldState(tNow, ws);
+            } else if (p2pSession.IsClient() && p2pSession.IsConnected()) {
+                if (const auto ws = p2pSession.ConsumeWorldState()) {
+                    friendlyFireEnabled = (ws->flags & 1u) != 0;
+                    infiniteAmmo = (ws->flags & 2u) != 0;
+                    if (p2pConfig.syncWorld) {
+                        if (hasClockSet) {
+                            A::SET_CLOCK_TIME(ws->hour, ws->minute, ws->second, false);
+                        }
+                        if (hasWeatherSet && ws->weatherHash != 0 && ws->weatherHash != p2pAppliedWeather) {
+                            p2pAppliedWeather = ws->weatherHash;
+                            A::SET_WEATHER_TYPE(ws->weatherHash, true, true, false, 0.0f, false, false);
+                        }
+                    }
+                }
+            }
+
+            if (const auto tp = p2pSession.ConsumeTeleport()) {
+                const Vec3 dest{tp->targetPos.x + 1.5f * static_cast<float>((p2pSession.LocalSlot() % 2) ? 1 : -1),
+                                tp->targetPos.y + 1.5f, tp->targetPos.z + 0.5f};
+                if (finite(dest)) {
+                    teleport_ped_safe(player, dest);
+                    if (hasHeading) A::SET_ENTITY_HEADING(player, tp->heading);
+                    set_status("Teleported by P2P Host");
+                }
+            }
+
+            for (const auto& dmg : p2pSession.ConsumeDamageEvents()) {
+                if (friendlyFireEnabled && hasApplyDmg && dmg.amount > 0) {
+                    A::APPLY_DAMAGE_TO_PED(player, dmg.amount, 0, Ref{}, false, dmg.weaponHash);
+                }
+            }
+
+            for (const auto& shot : p2pSession.ConsumeShots()) {
+                const int cloneSlot = p2pSession.PeerSlotToCloneSlot(shot.shooterSlot);
+                if (cloneSlot < 0) continue;
+                const auto it = find_active_clone(clones, static_cast<std::size_t>(cloneSlot));
+                if (it == clones.end()) continue;
+                const Vec3 from{shot.origin.x, shot.origin.y, shot.origin.z};
+                const Vec3 to{shot.target.x, shot.target.y, shot.target.z};
+                if (finite(from) && finite(to) && shot.weaponHash != 0) {
+                    if (hasShootIgnore) {
+                        A::SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY(
+                            from, to, 35, true, shot.weaponHash, it->actor, true, 250.0f, false, it->actor, Ref{});
+                    } else if (hasShootBullet) {
+                        A::SHOOT_SINGLE_BULLET_BETWEEN_COORDS(
+                            from, to, 35, true, shot.weaponHash, it->actor, false, 250.0f, false);
+                    }
+                }
+            }
+
+            // Reconcile remote peer slots (0..3 != LocalSlot) with local clone slots (0..2).
+            if (p2pSession.IsConnected()) {
+                for (std::size_t cloneSlot = 0; cloneSlot < kMaxClones; ++cloneSlot) {
+                    const int peerSlot = p2pSession.CloneSlotToPeerSlot(cloneSlot);
+                    const bool peerConnected = (peerSlot >= 0 && p2pSession.Peers()[peerSlot].connected);
+                    const auto activeIt = find_active_clone(clones, cloneSlot);
+                    const auto corpseIt = find_active_clone(corpses, cloneSlot);
+                    if (peerConnected) {
+                        if (activeIt == clones.end() && corpseIt == corpses.end() &&
+                            find_pending_clone(cloneSlot) == pendingSpawns.end() &&
+                            !cleaning(cloneSlot) && !spawnFailed[cloneSlot]) {
+                            request_create(cloneSlot);
+                        }
+                    } else {
+                        if (activeIt != clones.end() && activeIt->isRemotePeer && !cleaning(cloneSlot)) {
+                            request_remove(cloneSlot);
+                        }
+                    }
+                }
             }
         }
 
@@ -6798,6 +7183,162 @@ void run(void*) {
                     clear_clone_veh_target(c);
                 }
             }
+
+            // Peer-to-Peer Remote Player Synchronization
+            if (p2pSession.IsConnected()) {
+                const int peerSlot = p2pSession.CloneSlotToPeerSlot(c.slotId);
+                if (peerSlot >= 0 && p2pSession.Peers()[peerSlot].connected) {
+                    c.isRemotePeer = true;
+                    c.remotePeerSlot = static_cast<std::uint8_t>(peerSlot);
+                    c.device = InputDevice::None;
+                    coop_p2p::PlayerState rs{};
+                    if (p2pSession.SampleRemotePeer(static_cast<std::uint8_t>(peerSlot), tNow, rs)) {
+                        const Vec3 targetPos{rs.pos.x, rs.pos.y, rs.pos.z};
+                        const Vec3 targetVel{rs.vel.x, rs.vel.y, rs.vel.z};
+
+                        // Sync death & revive state
+                        const bool remoteDead = (rs.flags & coop_p2p::PlayerFlags::kIsDead) != 0;
+                        const bool cloneDead = ped_is_dead(c.actor, hasIsDead, hasPedDead);
+                        if (remoteDead && !cloneDead) {
+                            if (hasSetHealth) A::SET_ENTITY_HEALTH(c.actor, 0, Ref{}, false, false);
+                        } else if (!remoteDead && cloneDead) {
+                            if (hasResurrect) A::RESURRECT_PED(c.actor);
+                            else if (hasRevive) A::REVIVE_INJURED_PED(c.actor);
+                            if (hasSetHealth) A::SET_ENTITY_HEALTH(c.actor, rs.health > 0 ? rs.health : 200, Ref{}, false, false);
+                            if (finite(targetPos)) teleport_ped_safe_exact(c.actor, targetPos, hasCoordsNoOff);
+                        } else if (!remoteDead && hasSetHealth && rs.health > 0) {
+                            const int curHp = healthAvailable ? A::GET_ENTITY_HEALTH(c.actor) : rs.health;
+                            if (std::abs(curHp - rs.health) > 5) {
+                                A::SET_ENTITY_HEALTH(c.actor, rs.health, Ref{}, false, false);
+                            }
+                        }
+                        // Sync equipped weapon
+                        if (hasSetWeapon && rs.weaponHash != 0 && rs.weaponHash != c.lastRemoteWeapon) {
+                            c.lastRemoteWeapon = rs.weaponHash;
+                            A::SET_CURRENT_PED_WEAPON(c.actor, rs.weaponHash, true, 0, false, false, 4);
+                        }
+
+                        const bool remoteInVeh = (rs.flags & coop_p2p::PlayerFlags::kInVehicle) != 0;
+                        if (remoteInVeh && hasSetPedIntoVeh) {
+                            // Match either the local player's vehicle or the closest nearby vehicle of the same model.
+                            Ref localPlayerVeh{};
+                            if (hasInVeh && A::IS_PED_IN_ANY_VEHICLE(player, false, false, true) && hasGetVehUsing) {
+                                localPlayerVeh = A::GET_VEHICLE_PED_IS_USING(player, false);
+                            }
+                            Ref matchedVeh{};
+                            const Vec3 rvp{rs.vehPos.x, rs.vehPos.y, rs.vehPos.z};
+                            if (valid(localPlayerVeh) && A::DOES_ENTITY_EXIST(localPlayerVeh) && finite(rvp)) {
+                                const Vec3 pvp = A::GET_ENTITY_COORDS(localPlayerVeh, true);
+                                if (finite(pvp) && dist_sq(pvp, rvp) < 36.0f) {
+                                    matchedVeh = localPlayerVeh;
+                                }
+                            }
+                            if (!valid(matchedVeh) && finite(rvp)) {
+                                const Ref nearVeh = find_nearest_vehicle(rvp, 12.0f);
+                                if (valid(nearVeh) && A::DOES_ENTITY_EXIST(nearVeh)) {
+                                    const auto nearModel = static_cast<std::uint32_t>(A::GET_ENTITY_MODEL(nearVeh));
+                                    if (rs.vehModel == 0 || nearModel == rs.vehModel) {
+                                        matchedVeh = nearVeh;
+                                    }
+                                }
+                            }
+                            if (valid(matchedVeh)) {
+                                const bool alreadyInMatched = inVeh && hasGetVehUsing &&
+                                    same(A::GET_VEHICLE_PED_IS_USING(c.actor, false), matchedVeh);
+                                if (!alreadyInMatched) {
+                                    const int seat = std::clamp<int>(rs.vehSeat, -1, 3);
+                                    A::SET_PED_INTO_VEHICLE(c.actor, matchedVeh, seat);
+                                }
+                                // If remote peer is driving a vehicle the local player isn't driving, sync vehicle transform.
+                                const bool remoteDriver = (rs.flags & coop_p2p::PlayerFlags::kIsDriver) != 0;
+                                const bool localDrivingThis = valid(localPlayerVeh) && same(localPlayerVeh, matchedVeh) &&
+                                    hasGetSeat && same(A::GET_PED_IN_VEHICLE_SEAT(matchedVeh, -1), player);
+                                if (remoteDriver && !localDrivingThis && finite(rvp)) {
+                                    const Vec3 curVp = A::GET_ENTITY_COORDS(matchedVeh, true);
+                                    if (finite(curVp) && dist_sq(curVp, rvp) > 0.25f) {
+                                        const Vec3 blendVp{
+                                            curVp.x + (rvp.x - curVp.x) * 0.45f,
+                                            curVp.y + (rvp.y - curVp.y) * 0.45f,
+                                            curVp.z + (rvp.z - curVp.z) * 0.45f
+                                        };
+                                        if (hasCoordsNoOff) {
+                                            A::SET_ENTITY_COORDS_NO_OFFSET(matchedVeh, blendVp, true, false, false, -1.0f);
+                                        } else {
+                                            A::SET_ENTITY_COORDS(matchedVeh, blendVp, true, false, false, false, -1.0f);
+                                        }
+                                    }
+                                    if (hasSetEntityRot) {
+                                        const Vec3 vr{rs.vehRot.x, rs.vehRot.y, rs.vehRot.z};
+                                        if (finite(vr)) A::SET_ENTITY_ROTATION(matchedVeh, vr, 2, true);
+                                    }
+                                    if (hasSetEntityVel) {
+                                        const Vec3 vv{rs.vehVel.x, rs.vehVel.y, rs.vehVel.z};
+                                        if (finite(vv)) A::SET_ENTITY_VELOCITY(matchedVeh, vv);
+                                    }
+                                }
+                            } else if (finite(targetPos)) {
+                                // Remote peer is in a vehicle not yet spawned locally; mirror their world position smoothly.
+                                if (hasCoordsNoOff) {
+                                    A::SET_ENTITY_COORDS_NO_OFFSET(c.actor, targetPos, true, false, false, -1.0f);
+                                } else {
+                                    A::SET_ENTITY_COORDS(c.actor, targetPos, true, false, false, false, -1.0f);
+                                }
+                                if (hasHeading) A::SET_ENTITY_HEADING(c.actor, rs.heading);
+                            }
+                        } else if (finite(targetPos)) {
+                            if (inVeh && hasLeaveVeh) {
+                                const Ref curVeh = hasGetVehUsing ? A::GET_VEHICLE_PED_IS_USING(c.actor, false) : Ref{};
+                                if (valid(curVeh)) A::TASK_LEAVE_VEHICLE(c.actor, curVeh, 0, Ref{}, 0, 0);
+                            }
+                            const float dSq = finite(cpos) ? dist_sq(cpos, targetPos) : 9999.0f;
+                            const bool remoteAiming = (rs.flags & coop_p2p::PlayerFlags::kIsAiming) != 0;
+                            const bool remoteSprinting = (rs.flags & coop_p2p::PlayerFlags::kIsSprinting) != 0;
+                            const bool remoteWalking = (rs.flags & coop_p2p::PlayerFlags::kIsWalking) != 0;
+
+                            if (dSq > 16.0f) {
+                                // Large drift or teleport: snap cleanly.
+                                teleport_ped_safe_exact(c.actor, targetPos, hasCoordsNoOff);
+                                if (hasHeading) A::SET_ENTITY_HEADING(c.actor, rs.heading);
+                            } else {
+                                // Smoothly blend position & velocity while driving locomotion/aim animations.
+                                if (dSq > 0.35f) {
+                                    const Vec3 blended{
+                                        cpos.x + (targetPos.x - cpos.x) * 0.35f,
+                                        cpos.y + (targetPos.y - cpos.y) * 0.35f,
+                                        cpos.z + (targetPos.z - cpos.z) * 0.35f
+                                    };
+                                    teleport_ped_safe_exact(c.actor, blended, hasCoordsNoOff);
+                                }
+                                if (hasSetEntityVel && finite(targetVel)) {
+                                    A::SET_ENTITY_VELOCITY(c.actor, targetVel);
+                                }
+                                if (hasHeading) A::SET_ENTITY_HEADING(c.actor, rs.heading);
+                                if (tNow - c.lastRemoteTaskMs >= 200) {
+                                    c.lastRemoteTaskMs = tNow;
+                                    if (remoteAiming && hasAimWalkTask) {
+                                        const Vec3 aimPt{rs.aimTarget.x, rs.aimTarget.y, rs.aimTarget.z};
+                                        if (finite(aimPt)) {
+                                            A::TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD(
+                                                c.actor, targetPos, aimPt,
+                                                (remoteSprinting || remoteWalking) ? 1.5f : 0.0f,
+                                                0.5f, 0, 1, 0, Ref{});
+                                        }
+                                    } else if ((remoteSprinting || remoteWalking) && hasStraightWalkTask) {
+                                        const float pace = remoteSprinting ? 3.0f : 1.5f;
+                                        A::TASK_GO_STRAIGHT_TO_COORD(
+                                            c.actor, targetPos.x, targetPos.y, targetPos.z,
+                                            pace, 0, -1, 0, rs.heading, 0.5f, 0);
+                                    } else if (hasStand && dSq <= 0.35f) {
+                                        A::TASK_STAND_STILL(c.actor, 500);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            c.isRemotePeer = false;
 
             const InputDevice device = activeDevice(c);
             CloneInput in = device == InputDevice::None ? CloneInput{} :

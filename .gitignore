@@ -14,6 +14,7 @@ larp/
 probe/build/*
 !probe/build/coop_regression.cpp
 !probe/build/bridge_regression.cpp
+!probe/build/p2p_regression.cpp
 *.obj
 *.pdb
 *.lib

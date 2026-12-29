@@ -25,7 +25,8 @@ enum class Operation {
     ToggleAppearance, BorrowNearby, BorrowAimed, BorrowQuickNearest, SetCloneCharacter,
     CopyWeaponsToClone, CopyWeaponsToAll, CycleCloneWeapon, SetCloneWeapon,
     ToggleClonePickups, ToggleSharePickups, ToggleFriendlyFire, ToggleCloneRevive, CycleHealthBars, ToggleAmmoDisplay,
-    ToggleInfiniteAmmo, CyclePhoneCamera, CycleMenuShortcut
+    ToggleInfiniteAmmo, CyclePhoneCamera, CycleMenuShortcut,
+    P2PHost, P2PJoin, P2PDisconnect, P2PTeleportToHost, P2PToggleWorldSync, P2PScanLan, P2PJoinDiscovered
 };
 enum class SlotState { Empty, Creating, Waiting, Untracked, Active, Dead, Removing, Failed };
 
@@ -61,10 +62,29 @@ struct Device {
     }
 };
 
+struct P2PPeerRow {
+    std::string label;
+    bool connected = false;
+    bool isLocal = false;
+    bool operator==(const P2PPeerRow& other) const {
+        return label == other.label && connected == other.connected && isLocal == other.isLocal;
+    }
+};
+
+struct P2PDiscoveredRow {
+    std::string label;
+    std::string tag;
+    bool operator==(const P2PDiscoveredRow& other) const {
+        return label == other.label && tag == other.tag;
+    }
+};
+
 struct Slot {
     SlotState state = SlotState::Empty;
     bool removalFailed = false;
     bool retiringAppearance = false;
+    bool isRemotePeer = false;
+    std::string remotePeerLabel;
     std::string assignment = "Automatic";
     std::string weapon = "Unarmed";
     std::string character = "Jason";
@@ -73,7 +93,9 @@ struct Slot {
     std::vector<CharacterChoice> characters;
     bool operator==(const Slot& other) const {
         return state == other.state && removalFailed == other.removalFailed &&
-            retiringAppearance == other.retiringAppearance && assignment == other.assignment && weapon == other.weapon &&
+            retiringAppearance == other.retiringAppearance &&
+            isRemotePeer == other.isRemotePeer && remotePeerLabel == other.remotePeerLabel &&
+            assignment == other.assignment && weapon == other.weapon &&
             character == other.character && devices == other.devices &&
             weapons == other.weapons && characters == other.characters;
     }
@@ -101,6 +123,17 @@ struct View {
     bool testingAvailable = false;
     std::size_t testingTargetIndex = 0;
     std::string testingTarget;
+    std::string p2pStatus = "Offline";
+    bool p2pActive = false;
+    bool p2pIsHost = false;
+    bool p2pConnected = false;
+    bool p2pSyncWorld = true;
+    std::string p2pEndpoint = "127.0.0.1:7777";
+    std::string p2pPlayerName = "Player";
+    std::string p2pLastError;
+    std::vector<P2PPeerRow> p2pPeers;
+    bool p2pLanScanning = false;
+    std::vector<P2PDiscoveredRow> p2pDiscovered;
     bool operator==(const View& other) const {
         return protagonist == other.protagonist && protagonistDevices == other.protagonistDevices &&
             clones == other.clones && hasClones == other.hasClones &&
@@ -115,7 +148,13 @@ struct View {
             autoReviveClones == other.autoReviveClones &&
             testingEnabled == other.testingEnabled && testingAvailable == other.testingAvailable &&
             testingTargetIndex == other.testingTargetIndex &&
-            testingTarget == other.testingTarget;
+            testingTarget == other.testingTarget &&
+            p2pStatus == other.p2pStatus && p2pActive == other.p2pActive &&
+            p2pIsHost == other.p2pIsHost && p2pConnected == other.p2pConnected &&
+            p2pSyncWorld == other.p2pSyncWorld && p2pEndpoint == other.p2pEndpoint &&
+            p2pPlayerName == other.p2pPlayerName && p2pLastError == other.p2pLastError &&
+            p2pPeers == other.p2pPeers && p2pLanScanning == other.p2pLanScanning &&
+            p2pDiscovered == other.p2pDiscovered;
     }
 };
 
@@ -156,7 +195,8 @@ public:
             const auto& slot = view.clones[index];
             const std::string name = slot_tag(index);
             auto& page = menu_->AddPage(name);
-            const char* state = slot.retiringAppearance ? (slot.removalFailed ? "Cleanup failed" : "Cleaning up...") :
+            const char* state = slot.isRemotePeer ? "Remote P2P" :
+                slot.retiringAppearance ? (slot.removalFailed ? "Cleanup failed" : "Cleaning up...") :
                 slot.removalFailed ? "Removal failed" :
                 slot.state == SlotState::Removing ? "Removing..." :
                 slot.state == SlotState::Active ? "Active" :
@@ -166,12 +206,18 @@ public:
                 slot.state == SlotState::Untracked ? "Restart required" :
                 slot.state == SlotState::Failed ? "Creation failed" : "Not created";
             const shvi::ui::Color stateColor =
+                slot.isRemotePeer ? kTagOn :
                 slot.state == SlotState::Creating || slot.state == SlotState::Waiting ||
                 (slot.state == SlotState::Removing && !slot.removalFailed) ? kTagCreating :
                 slot.state == SlotState::Failed || slot.state == SlotState::Untracked || slot.removalFailed ? kTagFailed :
                 slot.state == SlotState::Active ? kTagActive :
                 slot.state == SlotState::Dead ? kTagDowned : kTagMuted;
             root.Submenu(name, page).Tag(state, stateColor);
+            if (slot.isRemotePeer) {
+                page.Section(slot.remotePeerLabel.empty() ? "Controlled by remote peer" : slot.remotePeerLabel);
+                page.Section("Managed automatically by Peer-to-Peer Co-op");
+                continue;
+            }
             if (slot.removalFailed) {
                 Button(page, slot.retiringAppearance ? "Retry previous actor cleanup" : "Retry removal",
                        {Operation::RetryCleanup, index});
@@ -250,6 +296,50 @@ public:
 
         if (view.hasClones) Button(root, "Reunite team", {Operation::Reunite});
         else root.Section("Reunite team requires another player");
+
+        auto& p2p = menu_->AddPage("Peer-to-Peer (2-4 Players)");
+        root.Submenu("Peer-to-Peer (P2P)", p2p)
+            .Tag(view.p2pStatus, view.p2pConnected ? kTagOn : (view.p2pActive ? kTagCreating : kTagMuted))
+            .Hint("Host or join a 2-4 player UDP peer-to-peer session");
+        p2p.Section("Player: " + view.p2pPlayerName + " | Target: " + view.p2pEndpoint);
+        if (!view.p2pLastError.empty()) {
+            p2p.Section("Last error: " + view.p2pLastError);
+        }
+        if (!view.p2pActive) {
+            Button(p2p, "Host P2P Session", {Operation::P2PHost})
+                .Hint("Listen for up to 3 friends on the port configured in coop.ini");
+            Button(p2p, "Join P2P Session", {Operation::P2PJoin})
+                .Hint("Connect to p2p_host:p2p_port configured in coop.ini");
+            Button(p2p, view.p2pLanScanning ? "Stop LAN Scan" : "Scan for LAN Hosts", {Operation::P2PScanLan})
+                .Tag(view.p2pLanScanning ? "Scanning..." : "", view.p2pLanScanning ? kTagCreating : kTagMuted)
+                .Hint("Auto-discover active P2P hosts on your local network");
+            for (std::size_t idx = 0; idx < view.p2pDiscovered.size(); ++idx) {
+                Button(p2p, "Join " + view.p2pDiscovered[idx].label, {Operation::P2PJoinDiscovered, idx})
+                    .Tag(view.p2pDiscovered[idx].tag, kTagOn)
+                    .Hint("One-click join this discovered LAN P2P session");
+            }
+        } else {
+            if (view.p2pIsHost) {
+                Button(p2p, "Summon all peers to me", {Operation::Reunite})
+                    .Hint("Teleport all connected remote players to your location");
+            } else if (view.p2pConnected) {
+                Button(p2p, "Teleport to Host", {Operation::P2PTeleportToHost})
+                    .Hint("Warp your character to the host's current position");
+            }
+            Button(p2p, view.p2pIsHost ? "Stop P2P Host" : "Disconnect from Host", {Operation::P2PDisconnect})
+                .Hint("End the current peer-to-peer session");
+        }
+        Button(p2p, "Sync Time & Weather", {Operation::P2PToggleWorldSync})
+            .Tag(view.p2pSyncWorld ? "On" : "Off", view.p2pSyncWorld ? kTagOn : kTagMuted)
+            .Hint("Synchronize GTA VI clock and weather from the host");
+        if (!view.p2pPeers.empty()) {
+            p2p.Section("Session Roster:");
+            for (const auto& peer : view.p2pPeers) {
+                p2p.Section(peer.label);
+            }
+        } else {
+            p2p.Section("Edit runtime/shvi/coop.ini or run Configure-P2P.ps1 to set IP/Port");
+        }
 
         if (view.cameraAvailable) {
             Button(root, "Dynamic camera", {Operation::Camera})
@@ -382,7 +472,7 @@ public:
 
         const auto& page = menu_->Current();
         const bool isRoot = &page == &menu_->Root();
-        if (isRoot) { style.maxVisible = 16; style.itemHeight *= 12.f / 16.f; }
+        if (isRoot) { style.maxVisible = 17; style.itemHeight *= 12.f / 17.f; }
         const auto& items = page.Items();
         const int top = menu_->ScrollTop(style);
         const int shown = std::min(style.maxVisible, static_cast<int>(items.size()) - top);
@@ -393,7 +483,7 @@ public:
         // Share the original root list height between rows and decorative captions.
         struct Group { int first; const char* caption; };
         constexpr Group groups[] = {
-            {0, "P L A Y E R S"}, {5, "D I S P L A Y"}, {9, "G A M E P L A Y"}, {13, "A D V A N C E D"}
+            {0, "P L A Y E R S"}, {6, "D I S P L A Y"}, {10, "G A M E P L A Y"}, {14, "A D V A N C E D"}
         };
         constexpr float groupHeight = 0.018f;
         constexpr float groupScale = 0.22f;
