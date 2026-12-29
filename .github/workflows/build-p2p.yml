@@ -24,11 +24,11 @@ jobs:
           }
           tar.exe -xf core.zip source/scripthook-vi source/minhook source/imgui source/zycore source/zydis
 
-      - name: Configure CMake (VS 2022 x64)
+      - name: Configure CMake (x64)
         shell: pwsh
         run: |
           $work = $PWD.Path
-          cmake -S probe -B plugin -G 'Visual Studio 17 2022' -A x64 `
+          cmake -S probe -B plugin -A x64 `
             "-DSHVI_SOURCE_DIR=$work/source/scripthook-vi" `
             -DLARP_BUILD_SHVI_CAMERA_CORE=OFF
 
