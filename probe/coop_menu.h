@@ -297,7 +297,7 @@ public:
         if (view.hasClones) Button(root, "Reunite team", {Operation::Reunite});
         else root.Section("Reunite team requires another player");
 
-        auto& p2p = menu_->AddPage("Peer-to-Peer (2-4 Players)");
+        auto& p2p = menu_->AddPage("Peer-to-Peer (P2P)");
         root.Submenu("Peer-to-Peer (P2P)", p2p)
             .Tag(view.p2pStatus, view.p2pConnected ? kTagOn : (view.p2pActive ? kTagCreating : kTagMuted))
             .Hint("Host or join a 2-4 player UDP peer-to-peer session");
